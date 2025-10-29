@@ -1,0 +1,113 @@
+`timescale 1ns/1ps
+
+module dense_layer (
+    input  wire                         clk,
+    input  wire                         rst,
+    input  wire                         valid_in,
+    input  wire signed [64*16-1:0]      dense_input,   // 64 lanes, Q1.15
+
+    output reg  signed [4*16-1:0]       dense_output,  // 4 lanes, Q1.15
+    output reg                          valid_out
+);
+    // ---------- parameters ----------
+    localparam DATA_WIDTH   = 16;
+    localparam FRAC_BITS    = 15;   // Q1.15
+    localparam INPUT_SIZE   = 64;
+    localparam DENSE_UNITS  = 4;
+    localparam ACCUM_WIDTH  = 48;   // headroom for 64 MACs of 16x16
+    localparam signed [ACCUM_WIDTH-1:0] ROUND = 48'sd1 << (FRAC_BITS-1);
+
+    // ---------- memories ----------
+    reg signed [DATA_WIDTH-1:0] dense_weights [0:INPUT_SIZE*DENSE_UNITS-1]; // Q1.15
+    reg signed [DATA_WIDTH-1:0] dense_bias    [0:DENSE_UNITS-1];            // Q1.15
+
+    initial begin
+        $readmemh("E:/verilog_files/lstm/mem_files/dense_weights.mem", dense_weights);
+        $readmemh("E:/verilog_files/lstm/mem_files/dense_bias.mem",    dense_bias);
+        $display("Dense mem: W[0]=%0d W[1]=%0d W[last]=%0d | B=%0d,%0d,%0d,%0d",
+                 dense_weights[0], dense_weights[1], dense_weights[INPUT_SIZE*DENSE_UNITS-1],
+                 dense_bias[0], dense_bias[1], dense_bias[2], dense_bias[3]);
+    end
+
+    // ---------- FSM ----------
+    localparam [1:0] IDLE=2'd0, COMPUTE=2'd1, OUT=2'd2;
+    reg [1:0] state, next_state;
+
+    always @(posedge clk) begin
+        if (rst) state <= IDLE;
+        else     state <= next_state;
+    end
+
+    always @(*) begin
+        case (state)
+            IDLE:    next_state = valid_in ? COMPUTE : IDLE;
+            COMPUTE: next_state = OUT;
+            OUT:     next_state = IDLE;
+            default: next_state = IDLE;
+        endcase
+    end
+
+    // ---------- datapath ----------
+    integer i, j;
+
+    reg signed [ACCUM_WIDTH-1:0] acc   [0:DENSE_UNITS-1]; // Q1.30 while summing
+    reg signed [DATA_WIDTH-1:0]  out_q [0:DENSE_UNITS-1]; // Q1.15
+
+    // temps MUST be declared outside loops in Verilog-2001
+    reg signed [DATA_WIDTH-1:0]  xj;
+    reg signed [DATA_WIDTH-1:0]  wij;
+    reg signed [31:0]            prod;     // Q2.30
+    reg signed [ACCUM_WIDTH-1:0] rsh_tmp;  // for rounding step
+    reg signed [31:0]            q15_tmp;  // after >>>15
+
+    function signed [15:0] sat16;
+        input signed [31:0] x; // Q1.15 in 32b
+        begin
+            if      (x >  32'sh00007FFF) sat16 = 16'sh7FFF;
+            else if (x < -32'sh00008000) sat16 = -16'sh8000;
+            else                         sat16 = x[15:0];
+        end
+    endfunction
+
+    always @(posedge clk) begin
+        if (rst) begin
+            for (i=0; i<DENSE_UNITS; i=i+1) begin
+                acc[i]   <= {ACCUM_WIDTH{1'b0}};
+                out_q[i] <= {DATA_WIDTH{1'b0}};
+            end
+            dense_output <= {DENSE_UNITS*DATA_WIDTH{1'b0}};
+            valid_out    <= 1'b0;
+        end else begin
+            valid_out <= 1'b0;
+
+            if (state==COMPUTE) begin
+                // init with bias promoted to Q1.30
+                for (i=0; i<DENSE_UNITS; i=i+1)
+                    acc[i] = {{(ACCUM_WIDTH-DATA_WIDTH){dense_bias[i][15]}}, dense_bias[i]} <<< FRAC_BITS;
+
+                // MACs
+                for (j=0; j<INPUT_SIZE; j=j+1) begin
+                    xj = dense_input[(j+1)*DATA_WIDTH-1 -: DATA_WIDTH]; // Q1.15
+                    for (i=0; i<DENSE_UNITS; i=i+1) begin
+                        wij  = dense_weights[j*DENSE_UNITS + i];        // Q1.15
+                        prod = xj * wij;                                 // Q2.30 (in 32b)
+                        acc[i] = acc[i] + {{(ACCUM_WIDTH-32){prod[31]}}, prod};
+                    end
+                end
+
+                // round, shift to Q1.15, saturate
+                for (i=0; i<DENSE_UNITS; i=i+1) begin
+                    rsh_tmp = acc[i] + ROUND;
+                    q15_tmp = rsh_tmp >>> FRAC_BITS;    // now Q1.15 in 32b
+                    out_q[i] <= sat16(q15_tmp);         // clamp to 16b
+                end
+            end
+
+            if (state==OUT) begin
+                for (i=0; i<DENSE_UNITS; i=i+1)
+                    dense_output[(i+1)*DATA_WIDTH-1 -: DATA_WIDTH] <= out_q[i];
+                valid_out <= 1'b1;
+            end
+        end
+    end
+endmodule

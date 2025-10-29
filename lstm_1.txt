@@ -1,0 +1,215 @@
+// lstm1.v - Verilog-2001
+// Formats: inputs/weights/bias Q8.8 (int16), gates/hidden/cell Q1.15 (int16)
+// Enable internal prints with +define+DEBUG
+
+module lstm1 (
+    input  wire                         clk,
+    input  wire                         rst,
+    input  wire                         valid_in,
+    input  wire signed [40*16-1:0]      input_vector,   // Q8.8 packed
+    input  wire signed [64*16-1:0]      h_prev,         // Q1.15 packed
+    input  wire signed [64*16-1:0]      c_prev,         // Q1.15 packed
+    output reg  signed [64*16-1:0]      h_next,         // Q1.15 packed
+    output reg  signed [64*16-1:0]      c_next,         // Q1.15 packed
+    output reg                          valid_out
+);
+
+    // ---------- params ----------
+    localparam DATA_WIDTH  = 16;
+    localparam FRAC_BITS   = 8;      // Q8.8
+    localparam ACCUM_WIDTH = 32;     // Q16.16
+    localparam INPUT_SIZE  = 40;
+    localparam UNITS       = 64;
+
+    localparam I_VEC_W     = INPUT_SIZE * DATA_WIDTH;
+    localparam H_VEC_W     = UNITS      * DATA_WIDTH;
+
+    localparam LUT_SIZE    = 1024;
+    localparam LUT_CENTER  = 10'd512;
+
+    localparam signed [31:0] ROUND15 = 32'sd16384; // 0.5 * 2^15 for rounding >>>15
+
+    localparam [1:0] IDLE=2'b00, COMPUTE=2'b01, ACTIVATE=2'b10, UPDATE_STATE=2'b11;
+
+    // ---------- memories ----------
+    reg signed [DATA_WIDTH-1:0] lstm1_bias      [0:255];        // Q8.8
+    reg signed [DATA_WIDTH-1:0] lstm1_kernel    [0:10239];      // Q8.8
+    reg signed [DATA_WIDTH-1:0] lstm1_recurrent [0:16383];      // Q8.8
+    reg signed [DATA_WIDTH-1:0] sigmoid_lut     [0:LUT_SIZE-1]; // Q1.15
+    reg signed [DATA_WIDTH-1:0] tanh_lut        [0:LUT_SIZE-1]; // Q1.15
+    reg signed [DATA_WIDTH-1:0] tanh_lut_c      [0:LUT_SIZE-1]; // Q1.15
+
+    // ---------- LUT index helpers ----------
+    function [9:0] idx_q16_16;
+        input signed [ACCUM_WIDTH-1:0] x; // Q16.16
+        reg   signed [21:0] s;
+    begin
+        if (^x === 1'bx) idx_q16_16 = LUT_CENTER;
+        else begin
+            s = x >>> 10;                 // Q16.16 -> Q16.6  (~*1/64)
+            s = s + LUT_CENTER;           // map [-8,+8] -> [0,1023]
+            if (s < 0) idx_q16_16 = 0; else if (s > 1023) idx_q16_16 = 1023; else idx_q16_16 = s[9:0];
+        end
+    end endfunction
+
+    function [9:0] idx_q1_15;
+        input signed [DATA_WIDTH-1:0] x; // Q1.15
+        reg   signed [15:0] s;
+    begin
+        if (^x === 1'bx) idx_q1_15 = LUT_CENTER;
+        else begin
+            s = (x >>> 9);                // ? x * 64
+            s = s + LUT_CENTER;
+            if (s < 0) idx_q1_15 = 0; else if (s > 1023) idx_q1_15 = 1023; else idx_q1_15 = s[9:0];
+        end
+    end endfunction
+
+    // ---------- load ROMs ----------
+    initial begin
+        $readmemh("E:/verilog_files/lstm/mem_files/lstm1_bias.mem",      lstm1_bias);
+        $readmemh("E:/verilog_files/lstm/mem_files/lstm1_kernel.mem",    lstm1_kernel);
+        $readmemh("E:/verilog_files/lstm/mem_files/lstm1_recurrent.mem", lstm1_recurrent);
+        $readmemh("E:/verilog_files/lstm/mem_files/sigmoid_lut.mem",     sigmoid_lut);
+        $readmemh("E:/verilog_files/lstm/mem_files/tanh_lut.mem",        tanh_lut);
+        $readmemh("E:/verilog_files/lstm/mem_files/tanh_lut_c.mem",      tanh_lut_c);
+
+        // quick sanity
+        $display("Sigmoid LUT[512] = %0d", sigmoid_lut[512]);
+        $display("Tanh   LUT[512] = %0d", tanh_lut[512]);
+        $display("Tanh   LUT C[512] = %0d", tanh_lut_c[512]);
+    end
+
+    // ---------- state ----------
+    reg [1:0] state, next_state;
+
+    // latched inputs (clean handoff)
+    reg signed [I_VEC_W-1:0] input_vector_q;
+    reg signed [H_VEC_W-1:0] h_prev_q, c_prev_q;
+
+    // pre-acts
+    reg signed [ACCUM_WIDTH-1:0] i_pre[0:UNITS-1], f_pre[0:UNITS-1], g_pre[0:UNITS-1], o_pre[0:UNITS-1];
+    // gates
+    reg signed [DATA_WIDTH-1:0]  i_gate[0:UNITS-1], f_gate[0:UNITS-1], g_gate[0:UNITS-1], o_gate[0:UNITS-1];
+    // temps
+    reg signed [DATA_WIDTH-1:0]  c_next_temp[0:UNITS-1], h_next_temp[0:UNITS-1];
+
+    // scratch
+    reg signed [DATA_WIDTH-1:0]  current_input, current_h, current_c, tanh_c_next;
+    reg signed [31:0]            f_c_prod, i_g_prod, o_tanh_prod;
+
+    integer i, j;
+
+    // ---------- FSM ----------
+    always @(posedge clk) begin
+        if (rst) begin
+            state <= IDLE;
+            valid_out <= 1'b0;
+        end else begin
+            state <= next_state;
+            valid_out <= (next_state == UPDATE_STATE);
+        end
+    end
+
+    always @(*) begin
+        case (state)
+            IDLE:         next_state = valid_in ? COMPUTE : IDLE;
+            COMPUTE:      next_state = ACTIVATE;
+            ACTIVATE:     next_state = UPDATE_STATE;
+            UPDATE_STATE: next_state = IDLE;
+            default:      next_state = IDLE;
+        endcase
+    end
+
+    // capture inputs on accept
+    always @(posedge clk) begin
+        if (rst) begin
+            input_vector_q <= {I_VEC_W{1'b0}};
+            h_prev_q       <= {H_VEC_W{1'b0}};
+            c_prev_q       <= {H_VEC_W{1'b0}};
+        end else if (state==IDLE && valid_in) begin
+            input_vector_q <= input_vector;
+            h_prev_q       <= h_prev;
+            c_prev_q       <= c_prev;
+        end
+    end
+
+    // ---------- datapath ----------
+    always @(posedge clk) begin
+        if (rst) begin
+            for (i=0;i<UNITS;i=i+1) begin
+                i_pre[i]<=0; f_pre[i]<=0; g_pre[i]<=0; o_pre[i]<=0;
+                i_gate[i]<=0; f_gate[i]<=0; g_gate[i]<=0; o_gate[i]<=0;
+                c_next_temp[i]<=0; h_next_temp[i]<=0;
+            end
+            h_next <= {H_VEC_W{1'b0}};
+            c_next <= {H_VEC_W{1'b0}};
+        end
+        else if (state==COMPUTE) begin
+            for (i=0;i<UNITS;i=i+1) begin
+                // bias (Q8.8) -> Q16.16
+                i_pre[i] = {{(ACCUM_WIDTH-DATA_WIDTH){lstm1_bias[i][15]}},               lstm1_bias[i]}               <<< FRAC_BITS;
+                f_pre[i] = {{(ACCUM_WIDTH-DATA_WIDTH){lstm1_bias[i+UNITS][15]}},        lstm1_bias[i+UNITS]}        <<< FRAC_BITS;
+                g_pre[i] = {{(ACCUM_WIDTH-DATA_WIDTH){lstm1_bias[i+2*UNITS][15]}},      lstm1_bias[i+2*UNITS]}      <<< FRAC_BITS;
+                o_pre[i] = {{(ACCUM_WIDTH-DATA_WIDTH){lstm1_bias[i+3*UNITS][15]}},      lstm1_bias[i+3*UNITS]}      <<< FRAC_BITS;
+
+                // input * kernel: Q8.8*Q8.8 -> Q16.16 (no shift needed)
+                for (j=0;j<INPUT_SIZE;j=j+1) begin
+                    current_input = input_vector_q[(j+1)*DATA_WIDTH-1 -: DATA_WIDTH];
+                    i_pre[i] = i_pre[i] + ( current_input * lstm1_kernel[j*256 + i] );
+                    f_pre[i] = f_pre[i] + ( current_input * lstm1_kernel[j*256 + i + UNITS] );
+                    g_pre[i] = g_pre[i] + ( current_input * lstm1_kernel[j*256 + i + 2*UNITS] );
+                    o_pre[i] = o_pre[i] + ( current_input * lstm1_kernel[j*256 + i + 3*UNITS] );
+                end
+
+                // recurrent: Q1.15 * Q8.8 -> Q9.23 ; align to Q16.16 by >>>7
+                for (j=0;j<UNITS;j=j+1) begin
+                    current_h = h_prev_q[(j+1)*DATA_WIDTH-1 -: DATA_WIDTH];
+                    i_pre[i] = i_pre[i] + ( (current_h * lstm1_recurrent[j*256 + i])                 >>> 7 );
+                    f_pre[i] = f_pre[i] + ( (current_h * lstm1_recurrent[j*256 + i + UNITS])        >>> 7 );
+                    g_pre[i] = g_pre[i] + ( (current_h * lstm1_recurrent[j*256 + i + 2*UNITS])     >>> 7 );
+                    o_pre[i] = o_pre[i] + ( (current_h * lstm1_recurrent[j*256 + i + 3*UNITS])     >>> 7 );
+                end
+
+                `ifdef DEBUG
+                if (i<4) $display("COMPUTE u%0d: i_pre=%0d f_pre=%0d g_pre=%0d o_pre=%0d idx=%0d",
+                                   i,i_pre[i],f_pre[i],g_pre[i],o_pre[i],idx_q16_16(i_pre[i]));
+                `endif
+            end
+        end
+        else if (state==ACTIVATE) begin
+            for (i=0;i<UNITS;i=i+1) begin
+                i_gate[i] = sigmoid_lut[idx_q16_16(i_pre[i])];
+                f_gate[i] = sigmoid_lut[idx_q16_16(f_pre[i])];
+                g_gate[i] = tanh_lut   [idx_q16_16(g_pre[i])];
+                o_gate[i] = sigmoid_lut[idx_q16_16(o_pre[i])];
+
+                `ifdef DEBUG
+                if (i<4) $display("ACTIVATE u%0d: i=%0d f=%0d g=%0d o=%0d",
+                                   i,i_gate[i],f_gate[i],g_gate[i],o_gate[i]);
+                `endif
+            end
+        end
+        else if (state==UPDATE_STATE) begin
+            for (i=0;i<UNITS;i=i+1) begin
+                current_c      = c_prev_q[(i+1)*DATA_WIDTH-1 -: DATA_WIDTH];
+
+                // rounded downsizing to Q1.15
+                f_c_prod       = ( (f_gate[i] * current_c)   + ROUND15 ) >>> 15;
+                i_g_prod       = ( (i_gate[i] * g_gate[i])   + ROUND15 ) >>> 15;
+                c_next_temp[i] = f_c_prod[15:0] + i_g_prod[15:0];
+
+                tanh_c_next    = tanh_lut_c[idx_q1_15(c_next_temp[i])];
+                o_tanh_prod    = ( (o_gate[i] * tanh_c_next) + ROUND15 ) >>> 15;
+                h_next_temp[i] = o_tanh_prod[15:0];
+
+                h_next[(i+1)*DATA_WIDTH-1 -: DATA_WIDTH] <= h_next_temp[i];
+                c_next[(i+1)*DATA_WIDTH-1 -: DATA_WIDTH] <= c_next_temp[i];
+
+                `ifdef DEBUG
+                if (i<4) $display("UPDATE u%0d: c_prev=%0d f*c=%0d i*g=%0d c_next=%0d tanh(c)=%0d h_next=%0d",
+                                   i,current_c,f_c_prod,i_g_prod,c_next_temp[i],tanh_c_next,h_next_temp[i]);
+                `endif
+            end
+        end
+    end
+endmodule

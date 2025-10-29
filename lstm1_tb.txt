@@ -1,0 +1,143 @@
+`timescale 1ns/1ps
+
+module lstm1_tb;
+
+    localparam DATA_WIDTH = 16;
+    localparam INPUT_SIZE = 40;
+    localparam LSTM_UNITS = 64;
+
+    reg clk;
+    reg rst;
+    reg valid_in;
+
+    reg  signed [INPUT_SIZE*DATA_WIDTH-1:0] input_vector;
+    reg  signed [LSTM_UNITS*DATA_WIDTH-1:0] h_prev;
+    reg  signed [LSTM_UNITS*DATA_WIDTH-1:0] c_prev;
+
+    wire signed [LSTM_UNITS*DATA_WIDTH-1:0] h_next;
+    wire signed [LSTM_UNITS*DATA_WIDTH-1:0] c_next;
+    wire valid_out;
+
+    // Keep your array names
+    reg signed [DATA_WIDTH-1:0] input_mem  [0:INPUT_SIZE-1];
+    reg signed [DATA_WIDTH-1:0] h_prev_mem [0:LSTM_UNITS-1];
+    reg signed [DATA_WIDTH-1:0] c_prev_mem [0:LSTM_UNITS-1];
+
+    // DUT
+    lstm1 uut (
+        .clk(clk),
+        .rst(rst),
+        .valid_in(valid_in),
+        .input_vector(input_vector),
+        .h_prev(h_prev),
+        .c_prev(c_prev),
+        .h_next(h_next),
+        .c_next(c_next),
+        .valid_out(valid_out)
+    );
+
+    // Clock 100 MHz
+    initial clk = 1'b0;
+    always #5 clk = ~clk;
+
+    integer i;
+
+    // ---- Load from input memory file (exactly 40 words) and pack ----
+    task load_inputs;
+    integer k;
+        begin
+            // zero initial states
+            for (k = 0; k < LSTM_UNITS; k = k + 1) begin
+                h_prev_mem[k] = 16'sd0;
+                c_prev_mem[k] = 16'sd0;
+            end
+
+            // optional clear (not required but avoids Xs in waves)
+            for (k = 0; k < INPUT_SIZE; k = k + 1)
+                input_mem[k] = 16'sd0;
+
+            // READ FROM FILE - first 40 words only
+            // Make sure the file has at least 40 lines of 16-bit HEX (Q8.8)
+            $readmemh("E:/verilog_files/lstm/mem_files/lstm1_input.mem",
+                      input_mem, 0, INPUT_SIZE-1);
+
+            // Pack inputs into the wide bus
+            for (k = 0; k < INPUT_SIZE; k = k + 1)
+                input_vector[(k+1)*DATA_WIDTH-1 -: DATA_WIDTH] = input_mem[k];
+
+            // Pack initial prev states (zeros here)
+            for (k = 0; k < LSTM_UNITS; k = k + 1) begin
+                h_prev[(k+1)*DATA_WIDTH-1 -: DATA_WIDTH] = h_prev_mem[k];
+                c_prev[(k+1)*DATA_WIDTH-1 -: DATA_WIDTH] = c_prev_mem[k];
+            end
+
+            // Quick sanity print of first 16 input values
+            $display("TB: input[0..15] = %0d %0d %0d %0d  %0d %0d %0d %0d  %0d %0d %0d %0d  %0d %0d %0d %0d",
+                     input_mem[0], input_mem[1], input_mem[2], input_mem[3],
+                     input_mem[4], input_mem[5], input_mem[6], input_mem[7],
+                     input_mem[8], input_mem[9], input_mem[10], input_mem[11],
+                     input_mem[12], input_mem[13], input_mem[14], input_mem[15]);
+        end
+    endtask
+
+    // ---- Stimulus ----
+    initial begin
+        rst = 1'b1;
+        valid_in = 1'b0;
+        input_vector = {INPUT_SIZE*DATA_WIDTH{1'b0}};
+        h_prev       = {LSTM_UNITS*DATA_WIDTH{1'b0}};
+        c_prev       = {LSTM_UNITS*DATA_WIDTH{1'b0}};
+
+        repeat (3) @(posedge clk);
+        rst = 1'b0;
+
+        load_inputs();
+
+        // one-cycle pulse in IDLE to accept the vector
+        @(posedge clk); valid_in = 1'b1;
+        @(posedge clk); valid_in = 1'b0;
+
+        // let it run a few cycles
+        repeat (12) @(posedge clk);
+        $finish;
+        
+    end
+
+    // ---- Print outputs one cycle AFTER valid_out (registered values) ----
+    reg valid_out_q;
+    always @(posedge clk) valid_out_q <= valid_out;
+
+    always @(posedge clk) begin
+        if (valid_out_q) begin
+            $display("TIME: %0t (one cycle after valid_out)", $time);
+            for (i = 0; i < LSTM_UNITS; i = i + 1)
+                $display("h_next[%0d]=%0d | c_next[%0d]=%0d",
+                         i,
+                         h_next[(i+1)*DATA_WIDTH-1 -: DATA_WIDTH],
+                         i,
+                         c_next[(i+1)*DATA_WIDTH-1 -: DATA_WIDTH]);
+        end
+    end
+    
+    
+ integer fd;
+integer i;
+reg signed [DATA_WIDTH-1:0] h_state [0:LSTM_UNITS-1];
+
+reg valid_out_q;
+always @(posedge clk) valid_out_q <= valid_out;   // one-cycle delay so outputs are registered
+
+always @(posedge clk) if (valid_out_q) begin
+  // slice packed h_next port into per-unit words
+  for (i = 0; i < LSTM_UNITS; i = i + 1)
+    h_state[i] = h_next[(i+1)*DATA_WIDTH-1 -: DATA_WIDTH];
+
+  // write to file for layer-2 TB
+  fd = $fopen("input_l2.mem", "w");
+  for (i = 0; i < LSTM_UNITS; i = i + 1)
+    $fwrite(fd, "%h\n", h_state[i]);
+  $fclose(fd);
+end
+
+
+endmodule
